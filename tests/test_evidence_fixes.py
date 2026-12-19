@@ -253,5 +253,25 @@ class Summary(unittest.TestCase):
         self.assertIn("questions flagged by the monitor", out)
 
 
+class SummaryLimits(unittest.TestCase):
+    def test_uncertified_questions_are_split_and_dead_actions_are_explained(self):
+        base = {"certified": False, "abstained": True, "em": 0.0, "f1": 0.0, "searches": 2, "llm_calls": 1,
+                "stop": "blocked", "action_stats": {}, "pathologies": {}, "derived": None}
+        ob = {"kind": "retrieve", "covered": True, "kappa": 1}
+        bridge = {"action": "Bridge"}
+        rs = [dict(base, coverage=0.0, steps=[bridge], action_stats={"Bridge": {"attempts": 1, "success": 0}}),
+              dict(base, coverage=0.5, steps=[], obligations=[ob]),
+              dict(base, coverage=1.0, steps=[], obligations=[ob])]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            controller.summary(rs, "m")
+        out = buf.getvalue()
+        self.assertIn("Questions without a certificate: 3", out)
+        self.assertIn("1  nothing found", out)
+        self.assertIn("1  the chain is only partly found", out)
+        self.assertIn("single independent source: 2/2", out)
+        self.assertIn("Bridge: 1 attempt(s) in 1 question(s), none improved the evidence; in 1 of those", out)
+
+
 if __name__ == "__main__":
     unittest.main()

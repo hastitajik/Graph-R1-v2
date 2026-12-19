@@ -14,7 +14,7 @@ import json
 
 from evidence.common import SEARCH_URL
 from evidence.provenance import norm
-from evidence.run_mvp import make_query, parse_results, retrieve_sync
+from evidence.matcher import make_query, parse_results, retrieve_sync
 
 
 def first_hit(results, golds):

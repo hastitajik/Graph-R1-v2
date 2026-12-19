@@ -72,6 +72,36 @@ def build_graph(state, drop=NO_DROP):
     return G
 
 
+class EvidenceGraph:
+    """The Evidence Support Graph G_E of ONE question as a persistent object (the G_E of the state
+    s_t = (G_E, O, Conflicts, Cuts, History)). It is kept for the whole episode and brought up to date after every
+    step; update() returns what the step changed (Delta G_E), which is what the retrieval-loop monitor looks at:
+    a step that leaves G_E as it was has found no evidence, however many passages it returned."""
+
+    def __init__(self):
+        self.G = nx.DiGraph()
+
+    def update(self, state):
+        new = build_graph(state)
+        old_nodes, new_nodes = set(self.G.nodes), set(new.nodes)
+        old_edges, new_edges = set(self.G.edges), set(new.edges)
+        self.G.remove_edges_from(old_edges - new_edges)
+        self.G.remove_nodes_from(old_nodes - new_nodes)
+        for n in new_nodes - old_nodes:
+            self.G.add_node(n, **new.nodes[n])
+        for u, v in new_edges - old_edges:
+            self.G.add_edge(u, v, **new.edges[u, v])
+        return {"nodes_added": len(new_nodes - old_nodes), "nodes_removed": len(old_nodes - new_nodes),
+                "edges_added": len(new_edges - old_edges), "edges_removed": len(old_edges - new_edges)}
+
+    @staticmethod
+    def changed(delta):
+        return any(delta.values())
+
+    def size(self):
+        return {"nodes": self.G.number_of_nodes(), "edges": self.G.number_of_edges()}
+
+
 def graph_units(G, oid):
     """Provenance units connected to obligation `oid` in G."""
     node = ("o", oid)
@@ -168,9 +198,11 @@ class Certificate:
         return {k: (list(v) if isinstance(v, tuple) else v) for k, v in self.__dict__.items()}
 
 
-def audit(state):
+def audit(state, G=None):
+    """Certificate of the state. `G` is the persistent G_E of the episode (already updated); without it the
+    graph is built from the state."""
     req = required_retrieve(state)
-    G = build_graph(state)
+    G = build_graph(state) if G is None else G
 
     # ---- coverage / chain
     uncovered = [o for o in req if not state.live_support(o)]

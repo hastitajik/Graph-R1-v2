@@ -16,7 +16,7 @@ Build once (a few minutes), from the project root:
   python3 -m evidence.provenance build
 Inspect:
   python3 -m evidence.provenance lookup '<hyperedge text>'
-The data folder defaults to expr/2WikiMultiHopQA; override it with EVIDENCE_DATA_DIR.
+The data folder comes from EVIDENCE_DATA_DIR (no default).
 
 Use in code:
   from evidence.provenance import ProvenanceIndex
@@ -32,9 +32,10 @@ from collections import Counter
 
 from evidence.common import DATA_DIR
 
-GRAPHML = f"{DATA_DIR}/graph_chunk_entity_relation.graphml"
-CHUNKS = f"{DATA_DIR}/kv_store_text_chunks.json"
-INDEX = f"{DATA_DIR}/provenance_index.json"
+_BASE = DATA_DIR or "EVIDENCE_DATA_DIR-is-not-set"
+GRAPHML = f"{_BASE}/graph_chunk_entity_relation.graphml"
+CHUNKS = f"{_BASE}/kv_store_text_chunks.json"
+INDEX = f"{_BASE}/provenance_index.json"
 SEP = "<SEP>"  # GRAPH_FIELD_SEP (confirmed in graphr1/prompt.py)
 
 TITLE_LINE = re.compile(r'(?m)^"([^"\n]+)"$')

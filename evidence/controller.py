@@ -8,7 +8,8 @@ Loop (one question):
     monitor  reasoning-pathology checks (below)
     propose  every applicable action, each with a gain, a cost and a success probability
     choose   the action with the best Value of Next Evidence, VNE = p * gain - cost
-    stop     no action with VNE > 0  ->  Answer (certified if the certificate is complete)
+    stop     no action with VNE > 0  ->  Answer, released only if the certificate is complete
+             (otherwise no answer is requested; --answer-uncertified overrides this)
 
 Actions
     FillGap   obligation uncovered and ready      search its fact (plain query; then compact form,
@@ -25,16 +26,23 @@ Actions
     Answer    certificate complete, VNE <= 0      (also the fall-back when nothing is worth buying)
 
 VNE
-    gain   = Weights.<tier> (x1 + number of blocked descendants for gap actions)
+    gain   = Risk(s) - Risk(s') if the action succeeds (Episode.risk_gain), no hand-set weight per action kind.
+             The unit is one missing condition of the certificate (an uncovered obligation, an unresolved
+             conflict, an unaudited critical cut, a confirmation-bias flag). Robustness (R) and provenance
+             diversity (D) are shared over all n required obligations, so improving them is worth at most 1/n of
+             a unit: the certificate always comes first.
     cost   = c_search * #queries + c_llm * #LLM-query calls
-    p      = (successes + prior_succ) / (attempts + prior_att), per action kind; by default the counts are
-             carried over the questions of the run (--no-learn-p: per question), so an optional action that
-             never pays (Diversify on a corpus with one article per fact) is dropped. FillGap and Verify
+    p      = (successes + prior_succ) / (attempts + prior_att), per action kind; by default per question
+             (reproducible). With --learn-p the counts are carried over the questions of the run, so an optional
+             action that never pays (Diversify on a corpus with one article per fact) is dropped. FillGap and Verify
              never fall below the prior: a certificate needs them. A Diversify that resolves a tied conflict
              keeps its own counts. A step succeeds when the audit vector (C, R, D, -X) Pareto-improves.
-    The tier weights are hyper-parameters (Weights, all on the command line). They only fix an
-    ORDER of importance (gap > conflict > challenge > fragile > unverified); the Pareto test is
-    what decides whether a step made progress. Ablate them.
+    The only numbers left are the cost of a query and of an LLM call (the lambda * Cost of the task) and the
+    prior of p. The Pareto test on (C, R, D, -X) decides whether a step made progress.
+
+Evidence Support Graph
+    G_E is one persistent object per question (audit.EvidenceGraph), updated after every step. A step reports its
+    Delta G_E (nodes / edges added and removed) in the trace and the final record carries the size of G_E.
 
 Policy (--policy)
     vne        the default: the legal action with the best VNE is chosen, as above
@@ -42,14 +50,19 @@ Policy (--policy)
                It can end a question only when the certificate is complete, and an invalid reply falls back to the
                VNE choice. Guards and audit are unchanged: the model proposes, it never accepts evidence or certifies.
 
-Reasoning-pathology monitor (flags go to the trace, the first three also act)
-    retrieval_loop       `stall_limit` consecutive search steps with no new item and no Pareto gain
-                         -> stop searching
+Reasoning-pathology monitor (flags go to the trace; the first four also act)
+    retrieval_loop       `stall_limit` consecutive search steps that leave G_E unchanged (Delta G_E = 0) and
+                         bring no Pareto gain -> stop searching
     over_retrieval       an obligation's last `novelty_limit` searches returned nothing new
                          -> no more searches for it
     confirmation_bias    every covered obligation rests on one known article (D = 0) and nothing was
                          challenged -> Challenge becomes allowed for the weakest obligation
-    premature_confidence the answer was produced while a required obligation was uncovered
+    ungrounded_leap      a reasoning edge that no passage of G_E supports: a covered obligation whose upstream hop
+                         has no evidence, or a support edge that Verify found unsupported by its own passage
+                         -> the edge is removed from G_E and the gap is reopened
+    premature_confidence the model's answer stays the same for two rounds in a row while some required obligation
+                         has kappa = 0. Without a certificate no answer is released, so this is measured only with
+                         --probe-uncertified (one extra LLM call per such round); the probe answer is never released
     ungrounded_answer    the answer of a retrieve-type question appears in none of the evidence
 
 Run (from the project root):
@@ -66,30 +79,24 @@ from dataclasses import dataclass, field, replace
 from openai import AsyncOpenAI
 
 from evidence import navigator
-from evidence.audit import audit, pareto_improves, required_retrieve, risk
-from evidence.common import LLM_BASE_URL, LLM_MODEL, SEARCH_URL
+from evidence.audit import EvidenceGraph, audit, pareto_improves, required_retrieve, risk
+from evidence.common import LLM_BASE_URL, LLM_MODEL, SEARCH_URL, VAR
 from evidence.derive import derive_answer, question_options
+from evidence.lexicon import STOP_WORDS
 from evidence.metrics import em_f1
 from evidence.obligations import extract_json
 from evidence.provenance import ProvenanceIndex, norm
-from evidence.run_mvp import (MAP_BATCH, PASSAGE_CHARS, answer_question, make_query, map_and_apply,
+from evidence.matcher import (MAP_BATCH, PASSAGE_CHARS, answer_question, make_query, map_and_apply,
                               parse_results, retrieve_sync)
 from evidence.state import MIN_QUOTE, UNKNOWN, EvidenceState, same_entity
 
 SEARCH_KINDS = ("FillGap", "Bridge", "Diversify", "Challenge")
 KINDS = SEARCH_KINDS + ("Verify",)
 ESSENTIAL = ("FillGap", "Verify")   # their success rate is never allowed to fall below the prior
-STOP_WORDS = {"the", "a", "an", "of", "is", "was", "were", "are", "be", "been", "in", "on", "at", "by",
-              "to", "for", "did", "does", "do", "has", "have", "had", "that", "which", "who"}
 
 
 @dataclass
 class Weights:
-    gap: float = 1.0          # an uncovered required obligation
-    conflict: float = 0.8     # an unresolved conflict
-    challenge: float = 0.2    # confirmation-bias challenge (no conflict known)
-    fragile: float = 0.3      # a single-source (kappa = 1) obligation
-    unverified: float = 0.15  # a critical cut not re-checked
     c_search: float = 0.05    # one retrieval query
     c_llm: float = 0.02       # one LLM call that writes queries
     prior_succ: float = 1.0   # pseudo-counts of the success probability: p0 = 1/4
@@ -145,9 +152,21 @@ def bridge_queries(state, oid, question):
     return _unique(qs, state.tried(oid))
 
 
+def anchors(text):
+    """Entity names written in an obligation template ('The director of Blue River is ?D' -> 'Blue River')."""
+    words = [w.strip(",.?'\"") for w in VAR.sub(" ", text).split()]
+    return " ".join(w for i, w in enumerate(words) if w[:1].isupper() and (i > 0 or w.lower() not in STOP_WORDS))
+
+
 def diversify_queries(state, oid):
+    """A second source of a fact is usually ANOTHER article that mentions it: the article of the value ('Ann Lee')
+    restates 'Ann Lee directed Blue River'. The first query is therefore the entity pair (the value plus the
+    entities of the fact), not the sentence, which finds the article that is already held."""
     inst = state.instantiate(oid)
-    return _unique([inst, compact_query(inst)], state.tried(oid))
+    own = [state.value(v) for v in state.own_vars(oid) if state.value(v)]
+    subj = [state.value(v) for v in sorted(state.dep_vars(oid)) if state.value(v)] or [anchors(state.obs[oid]["text"])]
+    pair = " ".join(own + [s for s in subj if s])
+    return _unique([pair, inst, compact_query(inst)], state.tried(oid))
 
 
 def challenge_queries(state, oid):
@@ -194,10 +213,25 @@ async def llm_json(client, model, system, user):
     return None, err
 
 
+def grounded(queries, *sources):
+    """Keep only queries whose capitalised words and numbers all occur in the given texts (the fact, the question,
+    the passages seen). A query word that comes from nowhere is the model's own memory (a guessed name) or a
+    garbled token ('bornasMirzaAbu...'): searching with it can only find the wrong entity."""
+    text = " ".join(str(s) for s in sources).lower()
+    keep = []
+    for q in queries:
+        words = [w.strip(".,?!:;'\"()") for w in str(q).split()]
+        glued = lambda w: len(w) > 20 or any(c.isupper() for c in w[1:]) and any(c.islower() for c in w[1:])  # noqa: E731
+        if all(w.lower() in text for w in words if w[:1].isupper() or w[:1].isdigit() or glued(w)):
+            keep.append(q)
+    return keep
+
+
 async def llm_queries(client, model, fact, mode):
     obj, err = await llm_json(client, model, REFORM_SYSTEM[mode], f"Fact: {fact}")
     qs = (obj or {}).get("queries") if isinstance(obj, dict) else None
-    return [str(q) for q in qs if isinstance(q, str)][:2] if isinstance(qs, list) else []
+    qs = [str(q) for q in qs if isinstance(q, str)][:2] if isinstance(qs, list) else []
+    return grounded(qs, fact)
 
 
 def context_snippets(state, n=6, chars=160):
@@ -211,7 +245,8 @@ async def informed_queries(client, model, question, fact, tried, snippets):
             "Retrieved so far:\n" + "\n".join(snippets))
     obj, err = await llm_json(client, model, REFORM_SYSTEM["informed"], user)
     qs = (obj or {}).get("queries") if isinstance(obj, dict) else None
-    return [str(q) for q in qs if isinstance(q, str)][:2] if isinstance(qs, list) else []
+    qs = [str(q) for q in qs if isinstance(q, str)][:2] if isinstance(qs, list) else []
+    return grounded(qs, question, fact, " ".join(snippets))
 
 
 # ------------------------------------------------------------------ the controller
@@ -250,6 +285,14 @@ class Episode:
         self.flags_seen = Counter()
         self.use_navigator = getattr(args, "policy", "vne") == "navigator"
         self.nav = Counter()                        # navigator outcomes: chosen / fallback / end
+        self.GE = EvidenceGraph()     # persistent G_E, updated after every step
+        self.leaps = set()            # support edges that Verify found unsupported by their own passage
+        self.answers = []             # probe answers of the rounds in which some obligation had kappa = 0
+
+    def certify(self):
+        """Bring G_E up to date and audit it. Returns (certificate, Delta G_E)."""
+        delta = self.GE.update(self.state)
+        return audit(self.state, self.GE.G), delta
 
     def better(self, before, after, kind):
         """Did the step help? A search that DISCOVERS a conflicting value (Diversify / Challenge) also counts:
@@ -269,6 +312,19 @@ class Episode:
         if kind in ESSENTIAL:   # a certificate needs them: bad luck on earlier questions must not switch them off
             p = max(p, self.W.prior_succ / self.W.prior_att)
         return p
+
+    def risk_gain(self, kind, oid, cert, own_conflict=False):
+        """Risk(s) - Risk(s') if the action succeeds, in units of one missing certificate condition.
+        FillGap and Bridge cover an obligation, Verify audits a critical cut, resolving a conflict removes X,
+        and a confirmation-bias Challenge removes the monitor flag: one unit each. A Diversify of an unchallenged
+        single source only improves robustness (R) and provenance diversity (D); those are shares over the n
+        required obligations, so together they are worth at most 1/n of a unit."""
+        if kind != "Diversify" or own_conflict:
+            return 1.0
+        n = max(len(required_retrieve(self.state)), 1)
+        r_part = 1.0 if oid in cert.unaudited else 0.0     # a robust obligation gains no R
+        d_part = 1.0 if self.state.kappa_known(oid) < 2 else 0.0
+        return (r_part + d_part) / (2.0 * n)
 
     def price(self, a: Action):
         a.n_search = 0 if a.kind == "Verify" else min(a.limit or self.W.max_queries,
@@ -295,15 +351,31 @@ class Episode:
     def monitor(self, cert):
         S = self.state
         flags = {"retrieval_loop": self.stall >= self.W.stall_limit,
-                 "over_retrieval": sorted(self.dead), "confirmation_bias": []}
+                 "over_retrieval": sorted(self.dead), "confirmation_bias": [], "ungrounded_leap": []}
         covered = [o for o in required_retrieve(S) if o not in cert.uncovered]
+        # a reasoning edge d -> o that no passage supports: o holds evidence although an upstream hop has none
+        leaps = {o for o in covered for d in S.obs[o]["depends_on"] if S.is_retrieve(d) and d in cert.uncovered}
+        flags["ungrounded_leap"] = sorted(leaps | self.leaps)
         if covered and not cert.uncovered and cert.d_prov == 0 and not self.challenged:
             weakest = min(covered, key=lambda o: min(S.items[k].coherence for k in S.live_support(o)))
             flags["confirmation_bias"] = [weakest]
-        for k in ("retrieval_loop", "over_retrieval", "confirmation_bias"):
+        for k in ("retrieval_loop", "over_retrieval", "confirmation_bias", "ungrounded_leap"):
             if flags[k]:
                 self.flags_seen[k] = 1   # a question is flagged once, however many steps it stays true
         return flags
+
+    async def probe_round(self, cert, flags):
+        """Premature confidence (spec): the answer stays the same for several rounds although some required
+        obligation still has kappa = 0. Measured only with --probe-uncertified (one extra LLM call per such round);
+        the probe answer is never released."""
+        if not getattr(self.args, "probe_uncertified", False) or not cert.uncovered:
+            return
+        ans, _ = await answer_question(self.client, self.args.model, self.state, self.question)
+        self.n_llm += 1
+        self.answers.append(norm(ans))
+        if len(self.answers) >= 2 and self.answers[-1] == self.answers[-2] and self.answers[-1] not in ("", "notfound"):
+            flags["premature_confidence"] = True
+            self.flags_seen["premature_confidence"] = 1
 
     def fillgap_mode(self, oid):
         """Next LLM help for an obligation whose plain queries are used up: one blind paraphrase, then up to
@@ -330,13 +402,12 @@ class Episode:
 
     def propose(self, cert, flags):
         S, W = self.state, self.W
-        req_ids = S.required_ids()
+
         acts = []
         conflicted = set(cert.unresolved)
         for oid in required_retrieve(S):
             if oid in cert.uncovered:
-                blocked_n = len([d for d in S.descendants(oid) if d in req_ids])
-                gain = W.gap * (1 + blocked_n)
+                gain = self.risk_gain("FillGap", oid, cert)
                 if S.ready(oid):
                     if ("FillGap", oid) not in self.banned and oid not in self.dead:
                         det = fillgap_queries(S, oid)
@@ -354,7 +425,7 @@ class Episode:
 
             own_conflict = bool(set(S.own_vars(oid)) & conflicted)
             if oid in cert.unaudited and ("Verify", oid) not in self.banned:
-                acts.append(Action("Verify", oid, [], None, W.unverified, "single point of failure"))
+                acts.append(Action("Verify", oid, [], None, self.risk_gain("Verify", oid, cert), "single point of failure"))
             if oid in self.dead:
                 continue
             if (S.kappa_known(oid) < 2 or own_conflict) and ("Diversify", oid) not in self.banned:
@@ -363,14 +434,18 @@ class Episode:
                 if det or mode:
                     # one query: the full sentence with the value in it. A second source needs no more,
                     # and at two queries the cost would exceed p * gain for the default weights.
-                    acts.append(Action("Diversify", oid, det, mode, W.conflict if own_conflict else W.fragile,
+                    acts.append(Action("Diversify", oid, det, mode, self.risk_gain("Diversify", oid, cert, own_conflict),
                                        "tied conflict" if own_conflict else "single source", limit=1))
-            if (own_conflict or oid in flags["confirmation_bias"]) and ("Challenge", oid) not in self.banned:
+            # a confirmation-bias challenge looks for evidence against a candidate answer: it waits until nothing is
+            # uncovered and the obligation is audited, so it never takes the place of a gap or a Verify
+            ready = not cert.uncovered and oid not in cert.unaudited
+            if (own_conflict or (oid in flags["confirmation_bias"] and ready)) and ("Challenge", oid) not in self.banned:
                 det = challenge_queries(S, oid)
                 mode = "counter" if ("Challenge", oid, "counter") not in self.llm_used else None
                 if det or mode:
-                    acts.append(Action("Challenge", oid, det, mode, W.conflict if own_conflict else W.challenge,
-                                       "conflict" if own_conflict else "confirmation bias"))
+                    # one counter query, like Diversify: at two queries the cost exceeds p * gain, never chosen
+                    acts.append(Action("Challenge", oid, det, mode, self.risk_gain("Challenge", oid, cert, own_conflict),
+                                       "conflict" if own_conflict else "confirmation bias", limit=1))
         return [self.price(a) for a in acts if a.kind not in self.W.disabled]
 
     # ---- execution
@@ -393,7 +468,8 @@ class Episode:
         if obj.get("supported") is True and len(quote) >= MIN_QUOTE and quote in norm(S.items[key].text):
             S.verified[(oid, key)] = True
             return "supported"
-        S.remove_support(oid, key)
+        S.remove_support(oid, key)    # the edge is not in G_E any more: the gap is open again
+        self.leaps.add(oid)
         self.reject_note = {"fact": S.instantiate(oid), "passage": S.items[key].text[:200]}
         return "rejected"
 
@@ -460,7 +536,8 @@ class Episode:
                     self.zero_novelty[a.oid] += 1
                     if self.zero_novelty[a.oid] >= W.novelty_limit:
                         self.dead.add(a.oid)
-        after = audit(S)
+        after, delta = self.certify()
+        rec["ge_delta"] = delta
         improved = self.better(before, after.vector, a.kind)
         st = self.stats.setdefault(a.stat, [0, 0])
         st[1] += 1
@@ -473,7 +550,9 @@ class Episode:
         rec["reward"] = round(d[0] + W.alpha * d[1] + W.beta * d[2] + W.gamma * d[3] - W.lam_cost * a.cost, 4)
         rec["vector"] = [round(x, 3) for x in after.vector]
         if a.kind != "Verify" and not (rec.get("errors") and not rec["queries"]):
-            self.stall = 0 if (improved or new_keys) else self.stall + 1
+            # retrieval loop (task): the search leaves the evidence graph as it was; passages that attach to nothing
+            # are not progress
+            self.stall = 0 if (improved or EvidenceGraph.changed(delta)) else self.stall + 1
         self.steps.append(rec)
         return after
 
@@ -514,8 +593,9 @@ class Episode:
         cert, stop = None, "max_steps"
         for step in range(1, self.args.max_steps + 1):
             await self.sweep()
-            cert = audit(S)
+            cert, _ = self.certify()
             flags = self.monitor(cert)
+            await self.probe_round(cert, flags)
             if flags["retrieval_loop"]:
                 stop = "stalled"
                 break
@@ -542,7 +622,7 @@ class Episode:
                 self.steps[-1]["navigator"] = note
         if stop in ("stalled", "max_steps", "budget"):  # a last look at held passages before answering
             await self.sweep()
-            cert = audit(S)
+            cert, _ = self.certify()
         return stop, cert
 
 
@@ -613,7 +693,10 @@ async def solve(client, args, prov, rec, W=None):
 
     gold = rec.get("gold") or []
     uncovered = list(cert.uncovered)
-    abstained = bool(getattr(args, "abstain_uncertified", False)) and not cert.complete
+    # An answer is released only with a complete certificate (default). Without one, no answer is requested from the
+    # LLM at all, so nothing can come from the model's memory. --answer-uncertified restores the old behaviour.
+    refuse = bool(getattr(args, "abstain_uncertified", True))
+    abstained = refuse and not cert.complete
     if abstained:
         ans, ans_err = "", None
     else:
@@ -628,6 +711,11 @@ async def solve(client, args, prov, rec, W=None):
     em, f1 = em_f1(ans, gold)
     grounded, why, basis = grounding(state, ans, rec["question"], derived)
     certified = cert.complete and (grounded or abstained)
+    unverified = ""
+    if refuse and ans and not certified:
+        # the certificate is complete but the answer is not backed by it: keep the text for diagnosis, release nothing
+        unverified, ans, abstained = ans, "", True
+        em, f1 = em_f1(ans, gold)
     cert_d = cert.to_dict()
     cert_d["risk"] = round(risk(cert.vector, W.lam_x, W.lam_r), 4)
     if cert.complete and not certified:
@@ -636,6 +724,12 @@ async def solve(client, args, prov, rec, W=None):
             stop = "ungrounded"   # the audit passed but the answer is not backed by it: do not call it certified
 
     pathologies = {k: v for k, v in ep.flags_seen.items()}
+    probe = ""
+    if getattr(args, "probe_uncertified", False) and not cert.complete:
+        # premature confidence: would the model answer although a required obligation has no evidence (kappa = 0)?
+        # The probe is a measurement only; its answer is never released.
+        probe, _ = await answer_question(client, args.model, state, rec["question"])
+        ep.n_llm += 1
     if derived and norm(ans_llm) != norm(derived["answer"]):
         pathologies["derive_mismatch"] = 1   # the LLM's comparison disagreed with the computed one
     if uncovered and ans:
@@ -647,7 +741,8 @@ async def solve(client, args, prov, rec, W=None):
 
     vals = state.all_values()
     return {
-        "answer": ans, "answer_llm": ans_llm, "derived": derived, "answer_error": ans_err, "em": em, "f1": f1,
+        "probe_answer": probe, "probe_em": em_f1(probe, gold)[0] if probe else None, "evidence_graph": ep.GE.size(),
+        "answer": ans, "answer_unverified": unverified, "answer_llm": ans_llm, "derived": derived, "answer_error": ans_err, "em": em, "f1": f1,
         "question": rec["question"], "gold": gold, "coverage": cert.coverage, "stop": stop,
         "certified": certified, "certificate": cert_d, "abstained": abstained,
         "answer_basis": basis if certified or grounded else None,
@@ -660,8 +755,7 @@ async def solve(client, args, prov, rec, W=None):
         "steps": ep.steps, "bindings": vals, "conflicts": state.conflicts(), "n_items": len(state.items),
         "obligations": [{"id": o, "kind": state.obs[o]["kind"], "text": state.instantiate(o),
                          "covered": state.covered(o), "kappa": state.kappa(o),
-                         "titles": sorted({t for k in state.live_support(o) for t in (state.items[k].titles or [UNKNOWN])}),
-                         "support": [state.items[k].text for k in state.live_support(o)]}
+                         "titles": sorted({t for k in state.live_support(o) for t in (state.items[k].titles or [UNKNOWN])})}
                         for o in state.order],
     }
 
@@ -689,29 +783,77 @@ def show(r):
     print(f"  pathologies={r['pathologies']} searches={r['searches']} llm={r['llm_calls']} bindings={r['bindings']}")
 
 
-def compact(i, r):
-    tag = "CERT" if r["certified"] else ("ABSTAIN" if r["abstained"] else "UNCERT")
-    print(f"[{i}] {tag} stop={r['stop']} EM={r['em']:.0f} s={r['searches']} llm={r['llm_calls']} "
-          f"ans='{r['answer'][:30]}' gold={[str(g)[:20] for g in (r['gold'] or [])[:2]]} | {r['question'][:60]}")
+STOP_TEXT = {
+    "certified": "certificate complete",
+    "no_positive_vne": "no useful action left, certificate incomplete",
+    "blocked": "an obligation is blocked, nothing to search",
+    "stalled": "retrieval loop detected, stopped searching",
+    "budget": "search budget used up",
+    "max_steps": "step limit reached",
+    "ungrounded": "certificate complete but the answer is not backed by it",
+}
+
+
+def compact(i, n, r):
+    """One line per question: status, correctness, answer vs gold, effort."""
+    if r["certified"]:
+        status = "CERTIFIED  "
+    elif r["abstained"]:
+        status = "NO ANSWER  "
+    else:
+        status = "UNCERTIFIED"
+    gold = [str(g)[:25] for g in (r["gold"] or [])[:2]]
+    verdict = "correct" if r["em"] >= 1 else "wrong  "
+    print(f"[{i + 1:3d}/{n}] {status} {verdict} | answer: {r['answer'][:30] or '-'} | gold: {gold} | "
+          f"searches {r['searches']}, llm {r['llm_calls']} | {r['question'][:70]}", flush=True)
 
 
 def summary(rs, model):
     avg = lambda xs, k: (sum(x[k] for x in xs) / len(xs)) if xs else float("nan")
     cert = [r for r in rs if r["certified"]]
     unc = [r for r in rs if not r["certified"]]
-    print(f"\n==== {len(rs)} questions | model={model}")
-    print(f"EM={avg(rs, 'em'):.3f} F1={avg(rs, 'f1'):.3f} | avg searches={avg(rs, 'searches'):.1f} "
-          f"avg LLM calls={avg(rs, 'llm_calls'):.1f}")
-    print(f"certified: {len(cert)}/{len(rs)}  EM={avg(cert, 'em'):.3f}  |  not certified: {len(unc)}  EM={avg(unc, 'em'):.3f}"
-          f"  (abstained {sum(r['abstained'] for r in unc)})")
-    print("stop reasons:", dict(Counter(r["stop"] for r in rs)))
+    n = len(rs)
+    print("\n" + "=" * 78)
+    print(f"RESULT: {n} questions | model={model}")
+    print("=" * 78)
+    print(f"Certified (answer released):  {len(cert)}/{n} ({len(cert) / max(n, 1):.0%}); "
+          f"correct among them: {sum(r['em'] for r in cert):.0f}/{len(cert)} ({avg(cert, 'em'):.1%})")
+    print(f"Not certified:                {len(unc)}/{n}; answered anyway: {sum(1 for r in unc if not r['abstained'])}, "
+          f"no answer given: {sum(r['abstained'] for r in unc)}")
+    print(f"EM={avg(rs, 'em'):.3f} F1={avg(rs, 'f1'):.3f} (a question without an answer counts as wrong) | "
+          f"avg searches={avg(rs, 'searches'):.1f} avg LLM calls={avg(rs, 'llm_calls'):.1f}")
+    print("\nWhy the loop stopped:")
+    for k, v in Counter(r["stop"] for r in rs).most_common():
+        print(f"  {v:4d}  {k}: {STOP_TEXT.get(k, k)}")
+    if unc:
+        none = [r for r in unc if (r.get("coverage") or 0) <= 0]
+        full = [r for r in unc if (r.get("coverage") or 0) >= 1]
+        part = len(unc) - len(none) - len(full)
+        print(f"\nQuestions without a certificate: {len(unc)}")
+        print(f"  {len(none):4d}  nothing found for any required fact (the first hop was not retrieved)")
+        print(f"  {part:4d}  the chain is only partly found")
+        print(f"  {len(full):4d}  every fact found, but the certificate was refused (answer not backed or cut not audited)")
+        print("  Whether the missing facts exist in the corpus at all is not decided here; "
+              "python3 -m evidence.diag separates retrieval misses from missing evidence.")
+    print("\nStatistics of the run:")
     acts = Counter()
     succ = Counter()
     for r in rs:
         for k, v in r["action_stats"].items():
             acts[k] += v["attempts"]
             succ[k] += v["success"]
+    cov = [o for r in rs for o in r.get("obligations", []) if o["kind"] == "retrieve" and o["covered"]]
+    if cov:
+        one = sum(1 for o in cov if o["kappa"] < 2)
+        print(f"covered retrieval obligations with a single independent source: {one}/{len(cov)} ({one / len(cov):.0%});"
+              " when this is high the corpus has one article per fact and Diversify cannot succeed")
     print("actions (success/attempts):", {k: f"{succ[k]}/{acts[k]}" for k in acts})
+    for kind in ("Bridge", "Challenge", "Diversify"):
+        if kind in acts and succ[kind] == 0:
+            ran = [r for r in rs if any(s["action"] == kind for s in r["steps"])]
+            dead = sum(1 for r in ran if (r.get("coverage") or 0) <= 0)
+            print(f"  {kind}: {acts[kind]} attempt(s) in {len(ran)} question(s), none improved the evidence; "
+                  f"in {dead} of those questions no required fact was covered at the end")
     nav = sum((Counter(r.get("navigator") or {}) for r in rs), Counter())
     if nav:
         print("navigator:", dict(nav), "(chosen = its choice was run, fallback = unusable reply or failed call so the "
@@ -760,14 +902,18 @@ async def main():
     ap.add_argument("--policy", choices=("vne", "navigator"), default="vne",
                     help="how the next action is chosen: the VNE rule (default) or a frozen-LLM Navigator "
                          "(evidence.navigator) that chooses among the same legal actions")
-    ap.add_argument("--abstain-uncertified", action="store_true",
-                    help="empty answer when the certificate is not complete (default: answer anyway, flagged)")
+    ap.add_argument("--answer-uncertified", dest="abstain_uncertified", action="store_false",
+                    help="answer even when the certificate is not complete, flagged as uncertified; the answer may then "
+                         "come from the model's memory (default: no answer without a complete certificate)")
+    ap.add_argument("--probe-uncertified", action="store_true",
+                    help="measure premature confidence: for every question without a certificate ask the model once "
+                         "for an answer; it is recorded as probe_answer and never released (one extra LLM call each)")
     ap.add_argument("--no-det-compare", dest="det_compare", action="store_false",
                     help="let the LLM answer date-comparison questions (default: compute them from the certified dates)")
-    ap.add_argument("--no-learn-p", dest="learn_p", action="store_false",
-                    help="estimate p per question only (default: the success counts of each optional action are "
-                         "carried over to the next questions of the run, so an action that never pays is dropped; "
-                         "with --concurrency > 1 the order of those updates, and so the run, is not bit-reproducible)")
+    ap.add_argument("--learn-p", dest="learn_p", action="store_true",
+                    help="carry the success counts of each optional action over to the next questions of the run, so "
+                         "an action that never pays is dropped (default: p is estimated per question, which makes the "
+                         "run reproducible; with --concurrency > 1 the order of those updates is not)")
     ap.add_argument("--disable", default="", help="comma list of action kinds to switch off, e.g. Diversify,Verify")
     ap.add_argument("--risk-mode", choices=("pareto", "scalar"), default="pareto",
                     help="how a step is judged: Pareto vector (default) or the scalar Risk of the plan")
@@ -779,7 +925,7 @@ async def main():
         ap.add_argument(f"--r-{f.replace('_', '-')}", type=float, default=getattr(d, f), help="step reward weight")
     ap.add_argument("--out", default="trace_ctrl.jsonl")
     ap.add_argument("--show", action="store_true")
-    for f in ("gap", "conflict", "challenge", "fragile", "unverified", "c_search", "c_llm", "prior_succ", "prior_att"):
+    for f in ("c_search", "c_llm", "prior_succ", "prior_att"):
         ap.add_argument(f"--w-{f.replace('_', '-')}", type=float, default=getattr(d, f))
     for f in ("stall_limit", "novelty_limit", "max_queries"):
         ap.add_argument(f"--{f.replace('_', '-')}", type=int, default=getattr(d, f))
@@ -790,8 +936,7 @@ async def main():
     state_mod.UNIT_MODE = args.unit
     W = replace(d, seen={}, alpha=args.r_alpha, beta=args.r_beta, gamma=args.r_gamma, lam_cost=args.r_lam_cost,
                 learn_p=args.learn_p, risk_mode=args.risk_mode, lam_x=args.lam_x, lam_r=args.lam_r, disabled=tuple(k for k in args.disable.split(",") if k),
-                **{f: getattr(args, f"w_{f}") for f in ("gap", "conflict", "challenge", "fragile", "unverified",
-                                                          "c_search", "c_llm", "prior_succ", "prior_att")},
+                **{f: getattr(args, f"w_{f}") for f in ("c_search", "c_llm", "prior_succ", "prior_att")},
                 **{f: getattr(args, f) for f in ("stall_limit", "novelty_limit", "max_queries")})
 
     recs = [json.loads(l) for l in open(args.obligations, encoding="utf-8")]
@@ -821,15 +966,20 @@ async def main():
                            "conflicts": {}, "n_items": 0, "obligations": []}
 
     results = {}
+    shown = 0
+    print(f"running {len(recs)} questions, up to {args.max_searches} searches each; one line per question, in order",
+          flush=True)
     with open(args.out, "w", encoding="utf-8") as f:
         for fut in asyncio.as_completed([asyncio.create_task(one(i, r)) for i, r in enumerate(recs)]):
             i, r = await fut
             results[i] = r
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
             f.flush()
-            if args.show:
-                show(r)
-            compact(i, r)
+            while shown in results:      # print in question order, as soon as all earlier questions are done
+                if args.show:
+                    show(results[shown])
+                compact(shown, len(recs), results[shown])
+                shown += 1
     summary([results[i] for i in sorted(results)], args.model)
 
 

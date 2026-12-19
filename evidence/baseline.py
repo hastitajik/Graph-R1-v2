@@ -3,14 +3,14 @@
 The loop is the one of Graph-R1 inference (<think> ... <query> ... </query> -> <knowledge> ... -> <answer>),
 run with the same frozen LLM through the OpenAI-compatible chat endpoint. No RL-trained policy.
 
-Run (project root):
-  python3 -m evidence.baseline --obligations obligations_bonsai30.jsonl --n 30 \
-      --search-url http://<ip>:8001/search --api-base http://<llm>/v1 --model <name> --out trace_base.jsonl
-
 With --no-search the same questions are answered from the model's own knowledge, with no retrieval at all
 (the NaiveGeneration system of the Graph-R1 paper). It needs no search API and its trace is marked
 "mode": "closed_book"; evidence.compare uses it to show how much of a retrieval system's accuracy the model
 already had without evidence.
+
+Run (project root):
+  python3 -m evidence.baseline --obligations obligations_bonsai30.jsonl --n 30 \
+      --search-url http://<ip>:8001/search --api-base http://<llm>/v1 --model <name> --out trace_base.jsonl
 """
 import argparse
 import asyncio
@@ -22,7 +22,7 @@ from openai import AsyncOpenAI
 from evidence.common import LLM_BASE_URL, LLM_MODEL, SEARCH_URL
 from evidence.metrics import em_f1
 from evidence.provenance import norm
-from evidence.run_mvp import parse_results, retrieve_sync
+from evidence.matcher import parse_results, retrieve_sync
 
 INSTR = """Answer the given question. You can query from knowledge base provided to you to answer the question. You can query knowledge as many times as you want.
 You must first conduct reasoning inside <think>...</think>. If you need to query knowledge, you can set a query statement between <query>...</query> to query from knowledge base after <think>...</think>.
@@ -44,7 +44,6 @@ Output format for answer:
 ...
 </answer>
 """
-SHORT = "\nKeep the text inside <answer> as short as possible (an entity, date, yes/no, or a few words), not a full sentence."
 CLOSED_INSTR = """Answer the given question from your own knowledge. No knowledge base is available and you cannot search.
 You must first conduct reasoning inside <think>...</think>, then output the final answer inside <answer>...</answer>.
 
@@ -57,6 +56,7 @@ Output format:
 </answer>
 """
 ANSWER_RE = re.compile(r"<answer>\s*(.*?)\s*(?:</answer>|$)", re.DOTALL)
+SHORT = "\nKeep the text inside <answer> as short as possible (an entity, date, yes/no, or a few words), not a full sentence."
 
 
 async def gen(client, args, msgs, stop):
@@ -100,7 +100,7 @@ async def run_one(client, args, rec):
             turns += 1
             out = await gen(client, args, msgs, ["</query>"])
             trail.append(out)
-            m = ANSWER_RE.search(out)
+            m = re.search(r"<answer>\s*(.*?)\s*(?:</answer>|$)", out, re.DOTALL)
             if m:
                 answer = m.group(1).strip()
                 break
@@ -121,7 +121,7 @@ async def run_one(client, args, rec):
             msgs.append({"role": "user", "content": "You must give your final answer now, inside <answer>...</answer>."})
             out = await gen(client, args, msgs, None)
             trail.append(out)
-            m = ANSWER_RE.search(out)
+            m = re.search(r"<answer>\s*(.*?)\s*(?:</answer>|$)", out, re.DOTALL)
             answer = (m.group(1) if m else out).strip()
     except Exception as e:
         err = f"{type(e).__name__}: {e}"[:200]

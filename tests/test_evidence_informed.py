@@ -47,19 +47,19 @@ class Informed(unittest.IsolatedAsyncioTestCase):
     async def test_informed_queries_read_the_retrieved_passages(self):
         # the plain forms find a passage about something else; only the informed query (built from the
         # title seen in that passage) finds the director
-        llm = FakeLLM(reform={"paraphrase": ["unhelpful words"], "informed": ["Blue River (1999) director"]},
+        llm = FakeLLM(reform={"paraphrase": ["unhelpful words"], "informed": ["Blue River film director"]},
                       answer="Mary Lee")
         table = dict(FULL)
         table["The director of Blue River is"] = hit("mom_a")      # retrieved, but not the fact
         table["director Blue River"] = []
-        table["Blue River (1999) director"] = hit("dir_a")
+        table["Blue River film director"] = hit("dir_a")
         r, llm = await self.run_ep(table, llm=llm, max_steps=20, max_searches=20)
         self.assertEqual(r["bindings"].get("?D"), "Ann Lee")
         self.assertTrue(llm.informed_prompts, "the informed mode must have been used")
         self.assertIn("Retrieved so far:", llm.informed_prompts[0])
         self.assertIn("Ann Lee", llm.informed_prompts[0])        # title of the passage that was retrieved
-        step = next(s for s in r["steps"] if "Blue River (1999) director" in s["queries"])
-        self.assertEqual(step["llm_queries"], ["Blue River (1999) director"])
+        step = next(s for s in r["steps"] if "Blue River film director" in s["queries"])
+        self.assertEqual(step["llm_queries"], ["Blue River film director"])
 
     async def test_informed_rounds_are_limited(self):
         llm = FakeLLM(reform={"informed": ["x one", "x two"]}, answer="guess")

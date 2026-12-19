@@ -22,6 +22,8 @@ def normalize_answer(s: str) -> str:
 def em_f1(pred: str, golds):
     """(EM, F1), each the max over the gold aliases. An empty prediction scores 0 on a non-empty gold."""
     best_em, best_f1 = 0.0, 0.0
+    if isinstance(golds, str):
+        golds = [golds]
     p = normalize_answer(pred).split()
     for g in golds or []:
         gt = normalize_answer(str(g)).split()

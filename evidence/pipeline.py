@@ -7,10 +7,8 @@ Steps (each is skipped when its output already exists, unless --force):
   1. provenance index   (python3 -m evidence.provenance build)
   2. obligations        (python3 -m evidence.obligations)            -> <out-dir>/obligations.jsonl
   3. controller         (python3 -m evidence.controller)             -> <out-dir>/trace_controller.jsonl
-     navigator          (only with --navigator; controller --policy navigator) -> <out-dir>/trace_navigator.jsonl
-  4. baseline          (python3 -m evidence.baseline --short)       -> <out-dir>/trace_baseline.jsonl
-     closed-book        (only with --closed-book; baseline --no-search) -> <out-dir>/trace_closed_book.jsonl
-  5. report             (python3 -m evidence.compare)                -> <out-dir>/report.md
+  4. baseline           (python3 -m evidence.baseline --short)       -> <out-dir>/trace_baseline.jsonl
+  5. comparison         (python3 -m evidence.compare)                -> printed, no file
   6. support graphs     (python3 -m evidence.export_graph)           -> <out-dir>/graphs/
 
 The same frozen LLM and the same /search API are used for every system, so the numbers are comparable.
@@ -27,15 +25,20 @@ from evidence.common import DATA_DIR, LLM_BASE_URL, LLM_MODEL, SEARCH_URL
 
 
 def run(args_list, log_path, out_path="", env=None):
-    cmd = [sys.executable, "-m"] + args_list
-    print("+", " ".join(cmd), flush=True)
+    cmd = [sys.executable, "-u", "-m"] + args_list
+    print(f"\n=== step: {args_list[0].replace('evidence.', '')} ===", flush=True)
+    # the step's output is shown live and also kept in its log file
     with open(log_path, "w", encoding="utf-8") as log:
-        p = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, **(env or {})))
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                             errors="replace", env=dict(os.environ, **(env or {})))
+        for line in p.stdout:
+            print(line.rstrip("\n"), flush=True)
+            log.write(line)
+        p.wait()
     if p.returncode != 0:
         print(f"step failed (exit {p.returncode}); see {log_path}", flush=True)
         sys.exit(p.returncode)
     text = open(log_path, encoding="utf-8").read()
-    print("\n".join("    " + t for t in text.strip().splitlines()[-8:]), flush=True)
     if "call(s) failed" in text:   # the controller reports LLM / search failures; such results are not usable
         try:
             os.remove(out_path) if out_path else None
@@ -86,12 +89,14 @@ def main():
     ap.add_argument("--api-base", default=LLM_BASE_URL)
     ap.add_argument("--model", default=LLM_MODEL)
     ap.add_argument("--skip-baseline", action="store_true")
+    ap.add_argument("--concurrency", type=int, default=3)
+    ap.add_argument("--force", action="store_true", help="recompute steps whose output exists")
     ap.add_argument("--navigator", action="store_true",
                     help="also run the controller with the frozen-LLM Navigator policy as an extra system")
     ap.add_argument("--closed-book", action="store_true",
                     help="also run the no-retrieval reference system (baseline --no-search) and add it to the report")
-    ap.add_argument("--concurrency", type=int, default=3)
-    ap.add_argument("--force", action="store_true", help="recompute steps whose output exists")
+    ap.add_argument("--probe-uncertified", action="store_true",
+                    help="also ask the answer prompt on questions without a certificate (never released) to measure premature confidence")
     args = ap.parse_args()
     if not args.search_url:
         ap.error("--search-url (or EVIDENCE_SEARCH_URL) is required")
@@ -121,7 +126,7 @@ def main():
     ctrl = ["evidence.controller", "--obligations", obl, "--n", str(n), "--concurrency", str(args.concurrency)] + srch + llm
 
     runs = {}
-    systems = {"controller": []}
+    systems = {"controller": ["--probe-uncertified"] if args.probe_uncertified else []}
     if args.navigator:
         systems["navigator"] = ["--policy", "navigator"]
     for name, extra in systems.items():
@@ -141,6 +146,7 @@ def main():
             run(["evidence.baseline", "--obligations", obl, "--n", str(n), "--short",
                  "--concurrency", str(args.concurrency), "--out", trace] + srch + llm, f"{out}/log_baseline.txt", trace)
         runs["baseline"] = trace
+
     if args.closed_book:
         trace = f"{out}/trace_closed_book.jsonl"
         if args.force or not done(trace):
@@ -148,13 +154,13 @@ def main():
                  "--concurrency", str(args.concurrency), "--out", trace] + llm, f"{out}/log_closed_book.txt", trace)
         runs["closed_book"] = trace
 
-    cmp_cmd =["evidence.compare", "--rejected", "--out", f"{out}/report.md"]
+    cmp_cmd = ["evidence.compare", "--rejected"]      # the comparison is printed, no report file is written
     for k, v in runs.items():
         cmp_cmd += ["--run", f"{k}={v}"]
     run(cmp_cmd, f"{out}/log_report.txt")
     run(["evidence.export_graph", "--trace", runs["controller"], "--obligations", obl, "--out", f"{out}/graphs"],
         f"{out}/log_graphs.txt")
-    print(f"\ndone. report: {out}/report.md   graphs: {out}/graphs/   traces: {out}/trace_*.jsonl")
+    print(f"\ndone. graphs: {out}/graphs/   traces: {out}/trace_*.jsonl")
 
 
 if __name__ == "__main__":

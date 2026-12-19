@@ -112,15 +112,15 @@ Pareto test decides success. Defaults: $w_{gap}=1,\ w_{conflict}=0.8,\ w_{chal}=
 For every executed step we also log the shaped reward $r=\Delta C+\alpha\Delta R_{\mathrm{rob}}+\beta\Delta D-\gamma\Delta X-\lambda\,\mathrm{cost}$
 ($\alpha=\beta=\gamma=0.5,\ \lambda=1$). It is a diagnostic: the controller is training-free and no policy is optimised on it.
 
-\paragraph{Reasoning-pathology monitor.} (i) \emph{retrieval loop}: three consecutive search steps without a new passage or a Pareto gain stop the search;
+\paragraph{Reasoning-pathology monitor.} (i) \emph{retrieval loop}: three consecutive search steps that leave the persistent evidence graph $G_E$ unchanged ($\Delta G_E=0$) and bring no Pareto gain stop the search;
 (ii) \emph{over-retrieval}: two searches for an obligation without a new passage close it; (iii) \emph{confirmation bias}: every covered obligation rests on one known
-article and nothing was challenged, so Challenge is allowed for the weakest one; (iv) \emph{premature confidence}: an answer produced while a required obligation is uncovered;
+article and nothing was challenged, so Challenge is allowed for the weakest one; (iv) \emph{ungrounded leap}: a reasoning edge no passage supports (a covered obligation over an unsupported hop, or a support edge that Verify rejects), which is removed from $G_E$; \emph{premature confidence}: the model would answer while a required obligation has $\kappa=0$, measured by a probe whose answer is never released;
 (v) \emph{ungrounded answer}: the answer occurs in none of the evidence; (vi) \emph{derive mismatch}: the LLM's comparison disagrees with the computed one.
-(i)--(iii) act on the control flow, (iv)--(vi) are reported.
+(i)--(iii) and the leap act on the control flow, the rest are reported.
 
 \paragraph{Stopping.} The loop ends when the certificate is complete and no action has $\VNE>0$ (\emph{certified}), when no action has $\VNE>0$ but the
 certificate is incomplete, when upstream hops are blocked, on a retrieval loop, or when the search budget (10 queries) or the step budget (12) is exhausted.
-An uncertified question is still answered (flagged) so that EM can be reported both ways; \texttt{--abstain-uncertified} refuses instead.
+An uncertified question receives no answer; \texttt{--answer-uncertified} answers it anyway (flagged), so that EM can also be reported without abstention.
 
 \begin{algorithm}[h]\caption{Evidence-certificate controller for one question}\small
 \begin{algorithmic}[1]

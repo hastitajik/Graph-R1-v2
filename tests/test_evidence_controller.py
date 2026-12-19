@@ -235,8 +235,8 @@ class QueryTests(unittest.TestCase):
 FULL = {  # a world where every query a good controller sends finds something
     "The director of Blue River is": hit("dir_a"),
     "The mother of Ann Lee is": hit("mom_a"),
-    "The director of Blue River is Ann Lee": hit("dir_b"),
-    "The mother of Ann Lee is Mary Lee": hit("mom_b"),
+    "Ann Lee Blue River": hit("dir_b"),          # a second source is another article: the value plus the entity
+    "Mary Lee Ann Lee": hit("mom_b"),
 }
 
 
@@ -258,8 +258,9 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["em"], 1.0)
         kinds = [s["action"] for s in r["steps"]]
         self.assertEqual(kinds[:2], ["FillGap", "FillGap"])
-        self.assertEqual(sum(k == "Verify" for k in kinds), 0 if r["certificate"]["r_struct"] == 1 and all(
-            v >= 2 for v in r["certificate"]["kappa"].values()) else kinds.count("Verify"))
+        # auditing a sole source is a certificate condition worth one unit of risk and costs no search, so it comes
+        # before the optional search for a second source (worth at most 1/n of a unit)
+        self.assertLessEqual(kinds.count("Verify"), 2)
         self.assertTrue(all(v >= 1 for v in r["certificate"]["kappa"].values()))
         self.assertLessEqual(r["searches"], 10)
         self.assertEqual(r["pathologies"].get("premature_confidence"), None)
@@ -344,6 +345,20 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_abstain_when_not_certified(self):
         r, llm = await self.run_ep({}, abstain_uncertified=True)
+        self.assertTrue(r["abstained"])
+        self.assertEqual(r["answer"], "")
+        self.assertEqual(llm.calls["answer"], 0)
+
+    async def test_default_is_no_answer_without_certificate(self):
+        # the option is absent from the arguments: the default must refuse, the model's memory is never used
+        a = args()
+        del a.abstain_uncertified
+        llm = FakeLLM()
+        rec = {"question": QUESTION, "gold": ["Mary Lee"], "obligations": json.loads(json.dumps(CHAIN))}
+        with mock.patch.object(controller, "retrieve_sync", lambda url, q: []), \
+                mock.patch.object(controller.asyncio, "sleep", mock.AsyncMock()):
+            r = await controller.solve(llm, a, prov(), rec)
+        self.assertFalse(r["certified"])
         self.assertTrue(r["abstained"])
         self.assertEqual(r["answer"], "")
         self.assertEqual(llm.calls["answer"], 0)

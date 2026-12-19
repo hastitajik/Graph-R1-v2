@@ -78,19 +78,12 @@ python3 -m evidence.pipeline --dataset datasets/2WikiMultiHopQA/raw/qa_test.json
     --out-dir runs/main
 ```
 
-Outputs in `runs/main/`: `report.md` (EM/F1, certificate tables, paired tests), `trace_<system>.jsonl`,
+Outputs in `runs/main/`: `trace_<system>.jsonl`,
 `graphs/` (support graph of each question).
 
-Add `--closed-book` to also run the no-retrieval reference system (the NaiveGeneration system of the Graph-R1
-paper: the same model answers from its own knowledge, with no search). The report then shows, for each system that
-searches, how many of its right answers the model already had without evidence.
-
-Add `--navigator` to also run the controller with a frozen-LLM Navigator that picks the next action (similar to Argus,
-without training). It only proposes; the guards, the audit and the certificate decide, and the default VNE rule is
-used whenever the model's reply is unusable.
-
-`python3 -m evidence.dynamic_graph` adds the verified claims of certified questions to a copy of the hypergraph, in
-Graph-R1's own hyperedge format, so the graph grows with use; see [EVIDENCE.md](EVIDENCE.md#dynamic-hypergraph).
+Optional extra systems of the same run: `--navigator` (controller whose next action is chosen by a frozen LLM),
+`--closed-book` (the model answers without any search, to show how much it already knew). The verified claims of a
+run can be added to a copy of the hypergraph with `python3 -m evidence.dynamic_graph` (see EVIDENCE.md).
 
 Tests (no GPU, no network): `python3 -m unittest discover -s tests -t .`
 
@@ -98,7 +91,7 @@ Tests (no GPU, no network): `python3 -m unittest discover -s tests -t .`
 
 | path | what |
 |---|---|
-| `evidence/` | **this project**: obligations, state and guards, audit and certificate, controller, baseline, statistics, pipeline |
+| `evidence/` | **this project**: obligations, state and guards, audit and certificate, controller, Navigator policy, baseline and closed-book reference, dynamic hypergraph, statistics, pipeline |
 | `tests/` | offline tests for the evidence layer |
 | `EVIDENCE.md` | architecture, flags, plan conformance, assumptions, known limits |
 | `paper/` | LaTeX method section |

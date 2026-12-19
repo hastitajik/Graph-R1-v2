@@ -8,9 +8,9 @@ is a baseline run. Prints (and writes) a markdown report:
   * overall EM / F1, searches, LLM calls per system
   * for controller runs: certified coverage, EM on certified / uncertified answers, and the selective EM
     (answer only certified questions; an abstained question counts as wrong) with its answered precision
-  * per question: which systems got it right
   * when one run is closed-book (its traces carry "mode": "closed_book", see evidence.baseline --no-search):
     for every other run, how many right answers the model already had without any search
+  * per question: which systems got it right
 """
 import argparse
 import json
@@ -113,7 +113,7 @@ def closed_book_section(runs):
         keys = [k for k in other if k in cb]
         if not keys:
             continue
-        rr =sum(1 for k in keys if right(cb[k]) and right(other[k]))
+        rr = sum(1 for k in keys if right(cb[k]) and right(other[k]))
         rw = sum(1 for k in keys if right(cb[k]) and not right(other[k]))
         wr = sum(1 for k in keys if not right(cb[k]) and right(other[k]))
         ww = len(keys) - rr - rw - wr
@@ -130,7 +130,7 @@ def closed_book_section(runs):
     return out
 
 
-def report(runs, ref=None, rejected=False):
+def report(runs, ref=None, rejected=False, per_question=True):
     rows = [summarize(n, rs) for n, rs in runs.items()]
     out = ["# Results", "", "| system | n | EM | EM 95% CI | F1 | searches | LLM calls / turns |", "|---|---|---|---|---|---|---|"]
     for r in rows:
@@ -194,8 +194,10 @@ def report(runs, ref=None, rejected=False):
     if len({len(v) for v in runs.values()}) > 1:
         out += ["", "WARNING: the runs have different numbers of questions " +
                 str({k: len(v) for k, v in runs.items()}) + "; the per-question table is cut to the shortest."]
+    if not per_question:
+        return "\n".join(out)
     n = min(len(v) for v in runs.values())
-    keyed = {k: {r["question"]: r for r in v} for k, v in runs.items()}
+    keyed ={k: {r["question"]: r for r in v} for k, v in runs.items()}
     qs = [r["question"] for r in next(iter(runs.values()))][:n]
     out += ["", "## Per question (1 = exact match)", "", "| # | " + " | ".join(names) + " | question |",
             "|---|" + "---|" * len(names) + "---|"]
@@ -212,15 +214,16 @@ def report(runs, ref=None, rejected=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", action="append", required=True, metavar="NAME=TRACE.jsonl")
-    ap.add_argument("--out", default="")
+    ap.add_argument("--out", default="", help="optional: also write the text to this file (default: print only)")
     ap.add_argument("--ref", default="", help="run that the paired comparison uses as reference (default: the first)")
     ap.add_argument("--rejected", action="store_true", help="list the facts Verify rejected")
+    ap.add_argument("--per-question", action="store_true", help="also print one row per question (long)")
     args = ap.parse_args()
     runs = {}
     for spec in args.run:
         name, _, path = spec.partition("=")
         runs[name] = load(path)
-    text = report(runs, args.ref, args.rejected)
+    text = report(runs, args.ref, args.rejected, args.per_question)
     print(text)
     if args.out:
         open(args.out, "w", encoding="utf-8").write(text + "\n")

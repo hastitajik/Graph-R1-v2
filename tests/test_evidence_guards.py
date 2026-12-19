@@ -8,7 +8,7 @@ import types
 import unittest
 
 from evidence import controller as C
-from evidence import run_mvp
+from evidence import matcher
 from evidence.audit import audit
 from evidence.state import EvidenceState, Item
 
@@ -105,7 +105,7 @@ class Retarget(unittest.TestCase):
         st.items["m"] = Item("m", txt, 0.9, ["Gustaf Molander"], 2, "q")
         client = FakeClient([{"passage": 0, "obligation": "o2", "bindings": {"?T2": "18 November 1888"},
                               "quote": "Gustaf Molander( 18 November 1888 – 19 June 1973)"}])
-        good, _, _, _ = asyncio.run(run_mvp.map_passages(client, "m", st, ["m"], ["o3", "o4"]))
+        good, _, _, _ = asyncio.run(matcher.map_passages(client, "m", st, ["m"], ["o3", "o4"]))
         self.assertEqual([m["obligation"] for m, _ in good], ["o4"])
 
 

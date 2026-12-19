@@ -18,19 +18,17 @@ answer is kept - so it never guesses.
 """
 import re
 
+from evidence.lexicon import BOTH, EARLIER, LATER, MONTHS as MONTH_NAMES
 from evidence.provenance import norm
 
-_MONTHS = {m: i for i, m in enumerate(
-    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+_MONTHS = {m: i for i, m in enumerate(MONTH_NAMES, 1)}
 _MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
 _DMY = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MON}\s+(\d{{3,4}})\b", re.I)
 _MDY = re.compile(rf"\b{_MON}\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{3,4}})\b", re.I)
 _MY = re.compile(rf"\b{_MON},?\s+(\d{{3,4}})\b", re.I)
 _Y = re.compile(r"(?<!\d)(\d{4})(?!\d)")
 
-_MIN = re.compile(r"\b(earlier|earliest|first|older|oldest|before|sooner)\b", re.I)
-_MAX = re.compile(r"\b(later|latest|more recently|recently|younger|youngest|after|last)\b", re.I)
-_YESNO = re.compile(r"\b(both|same|either)\b", re.I)
+_MIN, _MAX, _YESNO = EARLIER, LATER, BOTH
 
 
 def parse_date(s: str):

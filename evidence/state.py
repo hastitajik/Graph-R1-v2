@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass
 
 from evidence.common import VAR  # noqa: F401  (re-exported for callers that import it from here)
+from evidence.lexicon import ASKS_PLACE, ASKS_TIME, DATE_CUE, PLACE_CUE
 from evidence.provenance import norm
 
 UNKNOWN = "UNKNOWN"
@@ -33,11 +34,7 @@ SUBJECT_CHECK = os.environ.get("EVIDENCE_SUBJECT_CHECK", "1") != "0"
 
 # ---- cheap guards against wrong bindings (found in real traces) ---------------------------------
 MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
-_DATE_CUE = re.compile(r"\b(?:born|died|released|published|founded|married|established|premiered|opened)\s+on$"
-                       r"|\bdate of (?:birth|death)\b.*\bis$")
-_PLACE_CUE = re.compile(r"\b(?:born|died|buried|located|produced|filmed|based|graduated|educated|studied|raised)\s+(?:in|at|from)$"
-                        r"|\b(?:from|citizen of|native of)$"
-                        r"|\b(?:nationality|country|place of (?:birth|death)|birthplace|city)\b.*\bis$")
+_DATE_CUE, _PLACE_CUE = DATE_CUE, PLACE_CUE
 
 
 def date_only(v: str) -> bool:
@@ -47,8 +44,7 @@ def date_only(v: str) -> bool:
     return re.sub(r"[\d\W_]+", "", s) == "" and bool(re.search(r"\d", v))
 
 
-_ASKS_TIME = re.compile(r"\b(?:when|what year|which year|in what year|in which year|what date|which date|how old)\b", re.I)
-_ASKS_PLACE = re.compile(r"\b(?:where|which (?:country|city|place|state|town)|what (?:country|city|place|state|town))\b", re.I)
+_ASKS_TIME, _ASKS_PLACE = ASKS_TIME, ASKS_PLACE
 
 
 def _tokens(s: str) -> set:
@@ -115,11 +111,13 @@ def same_entity(a: str, b: str) -> bool:
 
 
 def is_self_reference(value: str, question: str) -> bool:
-    """The value is just the entity the question is about (e.g. 'uncle of X' bound to X itself)."""
+    """The value is just the entity the question is about (e.g. 'uncle of X' bound to X itself).
+    A parenthesised qualifier of a title ('In My Car (Ringo Starr Song)') is not the entity asked about: its
+    name may be the very answer, so only the question outside the parentheses is compared."""
     if not question or re.search(r"\d{4}", value):
         return False
     vt = _tokens(value)
-    return len(vt) >= 2 and vt <= _tokens(question)
+    return len(vt) >= 2 and vt <= _tokens(_PAREN.sub(" ", question))
 
 
 @dataclass
